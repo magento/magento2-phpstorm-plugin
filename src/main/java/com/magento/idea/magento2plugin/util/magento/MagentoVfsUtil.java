@@ -6,8 +6,6 @@
 package com.magento.idea.magento2plugin.util.magento;
 
 import com.intellij.openapi.project.Project;
-import com.intellij.openapi.util.text.StringUtilRt;
-import com.intellij.openapi.vfs.CharsetToolkit;
 import com.intellij.openapi.vfs.VfsUtilCore;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.openapi.vfs.VirtualFileManager;
@@ -50,13 +48,45 @@ public final class MagentoVfsUtil {
                 // Substituted binary file types still throw from FileContentImpl.getContentAsText().
             }
         }
-        final Charset charset = content.getFile().getCharset();
-        final String decoded = CharsetToolkit.bytesToString(
-                content.getContent(),
-                charset != null ? charset : StandardCharsets.UTF_8
-        );
+        return normalizeLineSeparators(decodeBytes(content.getContent(), content.getFile().getCharset()));
+    }
 
-        return StringUtilRt.convertLineSeparators(decoded);
+    private static @NotNull String decodeBytes(final byte @NotNull [] bytes, final @Nullable Charset fallbackCharset) {
+        if (bytes.length >= 3
+                && (bytes[0] & 0xFF) == 0xEF
+                && (bytes[1] & 0xFF) == 0xBB
+                && (bytes[2] & 0xFF) == 0xBF) {
+            return new String(bytes, 3, bytes.length - 3, StandardCharsets.UTF_8);
+        }
+        if (bytes.length >= 2 && (bytes[0] & 0xFF) == 0xFE && (bytes[1] & 0xFF) == 0xFF) {
+            return new String(bytes, 2, bytes.length - 2, StandardCharsets.UTF_16BE);
+        }
+        if (bytes.length >= 2 && (bytes[0] & 0xFF) == 0xFF && (bytes[1] & 0xFF) == 0xFE) {
+            return new String(bytes, 2, bytes.length - 2, StandardCharsets.UTF_16LE);
+        }
+        return new String(bytes, fallbackCharset != null ? fallbackCharset : StandardCharsets.UTF_8);
+    }
+
+    private static @NotNull String normalizeLineSeparators(final @NotNull String text) {
+        final int firstCr = text.indexOf('\r');
+        if (firstCr < 0) {
+            return text;
+        }
+        final int length = text.length();
+        final StringBuilder normalized = new StringBuilder(length);
+        normalized.append(text, 0, firstCr);
+        for (int i = firstCr; i < length; i++) {
+            final char ch = text.charAt(i);
+            if (ch == '\r') {
+                if (i + 1 < length && text.charAt(i + 1) == '\n') {
+                    i++;
+                }
+                normalized.append('\n');
+            } else {
+                normalized.append(ch);
+            }
+        }
+        return normalized.toString();
     }
 
     public static @NotNull Collection<VirtualFile> findMagentoFiles(

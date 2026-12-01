@@ -133,7 +133,7 @@ public class UiComponentIndexingDataTest extends BasePlatformTestCase {
                 Collections.emptyList(),
                 getTestRootDisposable()
         );
-        final String requireJs = "var config = {map: {'*': {'aliasA': 'Foo_Bar/js/a'}}, "
+        final String requireJs = "\uFEFFvar config = {map: {'*': {'aliasA': 'Foo_Bar/js/a'}},\r\n"
                 + "config: {mixins: {'Foo_Bar/js/a': {'Foo_Bar/js/a-mixin': true}}}};\r\n";
         final String phpModifier = "<?php\nreturn ['component' => '" + COMPONENT
                 + "', 'config' => ['template' => '" + TEMPLATE + "']];\n";
