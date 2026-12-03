@@ -6,6 +6,8 @@
 package com.magento.idea.magento2plugin.project.indexing;
 
 import com.intellij.openapi.application.ApplicationManager;
+import com.intellij.openapi.application.ModalityState;
+import com.intellij.openapi.application.ReadAction;
 import com.intellij.openapi.application.WriteAction;
 import com.intellij.openapi.module.Module;
 import com.intellij.openapi.module.ModuleManager;
@@ -32,6 +34,7 @@ import com.intellij.openapi.vfs.VfsUtilCore;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.openapi.vfs.VirtualFileManager;
 import com.intellij.util.Function;
+import com.intellij.util.concurrency.AppExecutorUtil;
 import com.magento.idea.magento2plugin.project.Settings;
 import com.magento.idea.magento2plugin.project.Settings.ManagedExclusion;
 import java.io.File;
@@ -45,7 +48,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -220,7 +223,7 @@ public class MagentoIndexingExclusionService {
     private volatile ExclusionSnapshot cachedSnapshot = null;
     private record CacheDirectories(String rootUrl, List<ExclusionCandidate> candidates) {}
     private volatile CacheDirectories cachedCacheDirectories;
-    private final AtomicBoolean cacheReconciliationPending = new AtomicBoolean();
+    private final AtomicLong reconciliationGeneration = new AtomicLong();
 
     public MagentoIndexingExclusionService(final @NotNull Project project) {
         this.project = project;
@@ -271,14 +274,7 @@ public class MagentoIndexingExclusionService {
                 }
                 cachedCacheDirectories = null;
                 invalidateCache();
-                if (cacheReconciliationPending.compareAndSet(false, true)) {
-                    ApplicationManager.getApplication().invokeLater(() -> {
-                        cacheReconciliationPending.set(false);
-                        if (!project.isDisposed()) {
-                            reconcileExclusionsOnStartup();
-                        }
-                    });
-                }
+                reconcileExclusionsOnStartup();
             }
         });
         project.getMessageBus().connect().subscribe(ModuleListener.TOPIC, new ModuleListener() {
@@ -361,7 +357,8 @@ public class MagentoIndexingExclusionService {
 
             final ResolvedExclusions resolved = resolveExclusions(
                     magentoPath,
-                    settings.getAdditionalExcludedPaths()
+                    settings.getAdditionalExcludedPaths(),
+                    false
             );
 
             final List<String> excludedPaths = new ArrayList<>();
@@ -518,6 +515,15 @@ public class MagentoIndexingExclusionService {
             final @Nullable Boolean enabledOverride,
             final @Nullable List<String> additionalPathsOverride
     ) {
+        return previewExclusions(magentoPathOverride, enabledOverride, additionalPathsOverride, true);
+    }
+
+    private @NotNull ExclusionPreview previewExclusions(
+            final @Nullable String magentoPathOverride,
+            final @Nullable Boolean enabledOverride,
+            final @Nullable List<String> additionalPathsOverride,
+            final boolean discoverCaches
+    ) {
         final Settings settings = Settings.getInstance(project);
         final boolean pluginEnabled = settings.pluginEnabled;
         final boolean exclusionEnabled = enabledOverride != null
@@ -567,7 +573,7 @@ public class MagentoIndexingExclusionService {
                 ? additionalPathsOverride
                 : settings.getAdditionalExcludedPaths();
 
-        final ResolvedExclusions resolved = resolveExclusions(magentoPath, additionalPaths);
+        final ResolvedExclusions resolved = resolveExclusions(magentoPath, additionalPaths, discoverCaches);
 
         final Set<String> targetUrls = new LinkedHashSet<>();
         for (final ExclusionEntry entry : resolved.entries) {
@@ -615,6 +621,14 @@ public class MagentoIndexingExclusionService {
     public @NotNull ExclusionApplyResult applyExclusions(
             final @Nullable Boolean enabledOverride,
             final @Nullable List<String> additionalPathsOverride
+    ) {
+        return applyExclusions(enabledOverride, additionalPathsOverride, true);
+    }
+
+    private @NotNull ExclusionApplyResult applyExclusions(
+            final @Nullable Boolean enabledOverride,
+            final @Nullable List<String> additionalPathsOverride,
+            final boolean discoverCaches
     ) {
         final Settings settings = Settings.getInstance(project);
 
@@ -666,7 +680,8 @@ public class MagentoIndexingExclusionService {
         final String magentoPath = Objects.requireNonNull(Settings.getMagentoPath(project));
         final ResolvedExclusions resolved = resolveExclusions(
                 magentoPath,
-                settings.getAdditionalExcludedPaths()
+                settings.getAdditionalExcludedPaths(),
+                discoverCaches
         );
 
         final Map<String, ExclusionEntry> targetEntriesByUrl = new LinkedHashMap<>();
@@ -761,32 +776,44 @@ public class MagentoIndexingExclusionService {
     }
 
     /**
-     * Reconciles exclusions during project startup or when project integration is enabled.
+     * Reconciles exclusions after startup or a directory change.
      */
     public void reconcileExclusionsOnStartup() {
+        final long generation = reconciliationGeneration.get();
+        ReadAction.nonBlocking(() -> {
+            final Settings settings = Settings.getInstance(project);
+            final VirtualFile root = settings.pluginEnabled && settings.isExcludeGeneratedFiles()
+                    ? resolveMagentoDirectory() : null;
+            if (root != null) {
+                discoverCacheDirectories(root);
+            }
+            return root;
+        }).coalesceBy(this)
+                .expireWith(project)
+                .expireWhen(() -> generation != reconciliationGeneration.get())
+                .finishOnUiThread(ModalityState.nonModal(), this::applyReconciledExclusions)
+                .submit(AppExecutorUtil.getAppExecutorService());
+    }
+
+    private void applyReconciledExclusions(final @Nullable VirtualFile scannedRoot) {
         final Settings settings = Settings.getInstance(project);
         if (!settings.pluginEnabled || !settings.isExcludeGeneratedFiles()) {
             if (!settings.getManagedExcludedFolders().isEmpty()) {
-                ApplicationManager.getApplication().invokeLater(() -> {
-                    if (!project.isDisposed()) {
-                        applyExclusions();
-                    }
-                });
+                applyExclusions(null, null, false);
             }
             return;
         }
 
-        if (!isMagentoPathConfiguredAndValid()) {
+        if (scannedRoot == null || !scannedRoot.equals(resolveMagentoDirectory())
+                || getCachedCacheDirectories(scannedRoot) == null) {
             return;
         }
 
-        final ExclusionPreview preview = previewExclusions(null, null);
+        final ExclusionPreview preview = previewExclusions(null, null, null, false);
         if (!preview.urlsToAdd().isEmpty() || !preview.urlsToRemove().isEmpty()) {
-            ApplicationManager.getApplication().invokeLater(() -> {
-                if (!project.isDisposed()) {
-                    applyExclusions();
-                }
-            });
+            applyExclusions(null, null, false);
+        } else {
+            notifyRootsChanged();
         }
     }
 
@@ -794,6 +821,7 @@ public class MagentoIndexingExclusionService {
      * Resets indexing exclusions, removing all plugin-managed exclusions.
      */
     public @NotNull ExclusionApplyResult resetExclusions() {
+        reconciliationGeneration.incrementAndGet();
         final Settings settings = Settings.getInstance(project);
         final List<String> currentManaged = new ArrayList<>(settings.getManagedExcludedFolders());
         final List<String> removed = removeManagedExclusions(currentManaged);
@@ -871,7 +899,8 @@ public class MagentoIndexingExclusionService {
 
     private @NotNull ResolvedExclusions resolveExclusions(
             final @NotNull String magentoPath,
-            final @NotNull List<String> additionalPaths
+            final @NotNull List<String> additionalPaths,
+            final boolean discoverCaches
     ) {
         final ResolvedExclusions result = new ResolvedExclusions();
         final String normalizedMagentoRoot = FileUtil.toSystemIndependentName(magentoPath.trim());
@@ -884,7 +913,13 @@ public class MagentoIndexingExclusionService {
         // 1. Process default candidates relative to Magento root
         final List<ExclusionCandidate> candidates = new ArrayList<>(DEFAULT_CANDIDATES);
         if (magentoDir != null) {
-            candidates.addAll(discoverCacheDirectories(magentoDir));
+            // The workspace file index can call this while processing a VFS write event.
+            final CacheDirectories caches = discoverCaches
+                    ? ReadAction.compute(() -> discoverCacheDirectories(magentoDir))
+                    : getCachedCacheDirectories(magentoDir);
+            if (caches != null) {
+                candidates.addAll(caches.candidates());
+            }
         }
         for (final ExclusionCandidate candidate : candidates) {
             final String relative = candidate.relativePath();
@@ -952,10 +987,15 @@ public class MagentoIndexingExclusionService {
         return result;
     }
 
-    private @NotNull List<ExclusionCandidate> discoverCacheDirectories(final @NotNull VirtualFile root) {
+    private @Nullable CacheDirectories getCachedCacheDirectories(final @NotNull VirtualFile root) {
         final CacheDirectories cached = cachedCacheDirectories;
-        if (cached != null && cached.rootUrl().equals(root.getUrl())) {
-            return cached.candidates();
+        return cached != null && cached.rootUrl().equals(root.getUrl()) ? cached : null;
+    }
+
+    private @NotNull CacheDirectories discoverCacheDirectories(final @NotNull VirtualFile root) {
+        final CacheDirectories cached = getCachedCacheDirectories(root);
+        if (cached != null) {
+            return cached;
         }
         final List<ExclusionCandidate> candidates = new ArrayList<>();
         VfsUtilCore.visitChildrenRecursively(root, new VirtualFileVisitor<Void>() {
@@ -980,8 +1020,11 @@ public class MagentoIndexingExclusionService {
             }
         });
         candidates.sort(java.util.Comparator.comparing(ExclusionCandidate::relativePath));
-        final List<ExclusionCandidate> result = List.copyOf(candidates);
-        cachedCacheDirectories = new CacheDirectories(root.getUrl(), result);
+        final CacheDirectories result = new CacheDirectories(root.getUrl(), List.copyOf(candidates));
+        synchronized (this) {
+            cachedCacheDirectories = result;
+            invalidateCache();
+        }
         return result;
     }
 
