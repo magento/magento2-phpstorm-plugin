@@ -36,6 +36,31 @@ class MagentoIndexingExclusionServiceTest : PhysicalMagentoProjectTestCase() {
     }
 
     @Test
+    fun testColdLibraryLookupDefersNestedCacheDiscovery() {
+        val cache = myFixture.addFileToProject("magento/vendor/acme/.cache/data.json", "{}").virtualFile
+        val settings = Settings.getInstance(project)
+        settings.magentoPath = myFixture.findFileInTempDir("magento")!!.path
+        settings.pluginEnabled = true
+        settings.setExcludeGeneratedFiles(true)
+        val service = getService()
+        service.invalidateCache()
+        val provider = MagentoAdditionalLibraryRootsProvider()
+
+        WriteAction.runAndWait<Throwable> {
+            val library = provider.getAdditionalProjectLibraries(project).single()
+            assertNull(library.unitedExcludeCondition)
+        }
+
+        service.reconcileExclusionsOnStartup()
+        PlatformTestUtil.waitWithEventsDispatching(
+            "Background discovery should exclude the nested cache",
+            { ProjectFileIndex.getInstance(project).isExcluded(cache) },
+            10
+        )
+        assertTrue(provider.getAdditionalProjectLibraries(project).single().unitedExcludeCondition!!.value(cache))
+    }
+
+    @Test
     fun testUnchangedLibrariesRemainEqualAfterSnapshotInvalidation() {
         myFixture.addFileToProject("vendor/acme/.cache/data.json", "{}")
         val settings = Settings.getInstance(project)
@@ -183,8 +208,11 @@ class MagentoIndexingExclusionServiceTest : PhysicalMagentoProjectTestCase() {
         val service = getService()
         service.applyExclusions()
         val cache = myFixture.addFileToProject("magento/tools/.cache/data.json", "{}").virtualFile
-        PlatformTestUtil.dispatchAllEventsInIdeEventQueue()
-        assertTrue(ProjectFileIndex.getInstance(project).isExcluded(cache))
+        PlatformTestUtil.waitWithEventsDispatching(
+            "New cache directory should be excluded",
+            { ProjectFileIndex.getInstance(project).isExcluded(cache) },
+            10
+        )
         assertFalse(ProjectFileIndex.getInstance(project).isExcluded(outside))
         service.resetExclusions()
         assertFalse(ProjectFileIndex.getInstance(project).isExcluded(cache))
@@ -669,11 +697,11 @@ class MagentoIndexingExclusionServiceTest : PhysicalMagentoProjectTestCase() {
 
         val service = getService()
         service.reconcileExclusionsOnStartup()
-        PlatformTestUtil.dispatchAllEventsInIdeEventQueue()
-
-        val managed = settings.getManagedExcludedFolders()
-        assertFalse(managed.isEmpty())
-        assertTrue(managed.any { it.contains("var/cache") })
+        PlatformTestUtil.waitWithEventsDispatching(
+            "Startup should apply default exclusions",
+            { settings.getManagedExcludedFolders().any { it.endsWith("/var/cache") } },
+            10
+        )
     }
 
     @Test
