@@ -915,7 +915,7 @@ public class MagentoIndexingExclusionService {
         if (magentoDir != null) {
             // The workspace file index can call this while processing a VFS write event.
             final CacheDirectories caches = discoverCaches
-                    ? ReadAction.compute(() -> discoverCacheDirectories(magentoDir))
+                    ? ReadAction.computeBlocking(() -> discoverCacheDirectories(magentoDir))
                     : getCachedCacheDirectories(magentoDir);
             if (caches != null) {
                 candidates.addAll(caches.candidates());
