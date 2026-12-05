@@ -5,6 +5,11 @@
 
 package com.magento.idea.magento2plugin.inspections.xml;
 
+import com.intellij.openapi.application.WriteAction;
+import com.intellij.openapi.vfs.VirtualFile;
+import com.intellij.psi.impl.PsiManagerEx;
+import com.intellij.psi.impl.file.impl.FileManager;
+import com.magento.idea.magento2plugin.inspections.validator.PhpClassExistenceValidator;
 import com.magento.idea.magento2plugin.magento.files.ModuleDiXml;
 
 public class TypeConfigurationTagTypesInspectionTest extends InspectionXmlFixtureTestCase {
@@ -48,6 +53,35 @@ public class TypeConfigurationTagTypesInspectionTest extends InspectionXmlFixtur
         );
 
         assertHasNoHighlighting(errorMessage);
+    }
+
+    public void testTypeExistenceDoesNotLoadPhpPsi() {
+        final VirtualFile phpFile = myFixture.addFileToProject("IndexedDeclarations.php", """
+                <?php
+                namespace MagentoRegression;
+                class StubLookupProof {}
+                interface StubLookupContract {}
+                """).getVirtualFile();
+        final FileManager fileManager = PsiManagerEx.getInstanceEx(getProject()).getFileManager();
+        WriteAction.run(() -> fileManager.setViewProvider(phpFile, null));
+        assertNull(fileManager.findCachedViewProvider(phpFile));
+
+        final PhpClassExistenceValidator validator = new PhpClassExistenceValidator(getProject());
+        assertTrue(validator.validate("MagentoRegression\\StubLookupProof"));
+        assertTrue(validator.classExists(getProject(), "\\magentoregression\\stublookupcontract"));
+        assertFalse(validator.validate("DifferentNamespace\\StubLookupProof"));
+        assertNull("Existence checks should not load the declaration's PHP PSI",
+                fileManager.findCachedViewProvider(phpFile));
+    }
+
+    public void testTypeExistenceRecognizesClassAlias() {
+        myFixture.addFileToProject("IndexedAlias.php", """
+                <?php
+                class StubLookupAliasTarget {}
+                class_alias(StubLookupAliasTarget::class, 'StubLookupAlias');
+                """);
+
+        assertTrue(new PhpClassExistenceValidator(getProject()).validate("StubLookupAlias"));
     }
 
     /**
